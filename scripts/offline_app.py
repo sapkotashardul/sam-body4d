@@ -22,6 +22,7 @@ import cv2
 import glob
 import random
 import numpy as np
+from pathlib import Path
 import torch.nn.functional as F
 
 from PIL import Image
@@ -83,6 +84,11 @@ def read_frame_at(path: str, idx: int):
         return None
     frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
     return Image.fromarray(frame)
+
+
+def is_video_file(path: str) -> bool:
+    ext = os.path.splitext(path)[1].lower()
+    return ext in {".mp4", ".mov", ".m4v", ".avi"}
 
 
 def build_sam3_3d_body_config(cfg):
@@ -251,9 +257,12 @@ class OfflineApp:
             os.makedirs(f"{self.OUTPUT_DIR}/mesh_4d_individual/{obj_id}", exist_ok=True)
             os.makedirs(f"{self.OUTPUT_DIR}/focal_4d_individual/{obj_id}", exist_ok=True)
             os.makedirs(f"{self.OUTPUT_DIR}/rendered_frames_individual/{obj_id}", exist_ok=True)
+            os.makedirs(f"{self.OUTPUT_DIR}/pose_3d_individual/{obj_id}", exist_ok=True)
 
         batch_size = self.RUNTIME['batch_size']
         n = len(images_list)
+        frame_numbers = [int(Path(p).stem) for p in images_list]
+        pose_buffers = {obj_id: [None] * n for obj_id in self.RUNTIME['out_obj_ids']}
         
         # Optional, detect occlusions
         pred_res = self.RUNTIME['detection_resolution']
@@ -475,9 +484,40 @@ class OfflineApp:
                     image_path=image_path,
                     id_current=id_current,
                 )
+                if mask_output is not None:
+                    global_idx = i + frame_id
+                    for ri, person_output in enumerate(mask_output):
+                        if person_output is None:
+                            continue
+                        if "pred_keypoints_3d" not in person_output:
+                            continue
+                        obj_id = id_current[ri] if id_current and ri < len(id_current) else (ri + 1)
+                        if obj_id not in pose_buffers:
+                            pose_buffers[obj_id] = [None] * n
+                            os.makedirs(f"{self.OUTPUT_DIR}/pose_3d_individual/{obj_id}", exist_ok=True)
+                        kps3d = person_output["pred_keypoints_3d"]
+                        pose_buffers[obj_id][global_idx] = kps3d
+                        pose_path = f"{self.OUTPUT_DIR}/pose_3d_individual/{obj_id}/{os.path.basename(image_path)[:-4]}.npy"
+                        np.save(pose_path, kps3d.astype(np.float32))
 
         out_4d_path = os.path.join(self.OUTPUT_DIR, f"4d_{time.time():.0f}.mp4")
         jpg_folder_to_mp4(f"{self.OUTPUT_DIR}/rendered_frames", out_4d_path)
+
+        for obj_id, buf in pose_buffers.items():
+            if not any(v is not None for v in buf):
+                continue
+            first = next(v for v in buf if v is not None)
+            if first.ndim != 2 or first.shape[1] != 3:
+                raise ValueError(f"Unexpected keypoints shape for obj_id={obj_id}: {first.shape}")
+            out = np.full((len(buf), first.shape[0], 3), np.nan, dtype=np.float32)
+            for t, v in enumerate(buf):
+                if v is not None:
+                    out[t] = v.astype(np.float32)
+            np.savez_compressed(
+                f"{self.OUTPUT_DIR}/pose_3d_individual/{obj_id}.npz",
+                keypoints_3d=out,
+                frame_numbers=np.asarray(frame_numbers, dtype=np.int64),
+            )
 
         return out_4d_path
 
@@ -490,7 +530,7 @@ def inference(args):
         os.makedirs(predictor.OUTPUT_DIR, exist_ok=True)
 
     # human detection on the frame where human FIRST appear
-    if os.path.isfile(args.input_video) and args.input_video.endswith(".mp4"):
+    if os.path.isfile(args.input_video) and is_video_file(args.input_video):
         input_type = "video"
         image = read_frame_at(args.input_video, 0)
         width, height = image.size
@@ -566,9 +606,9 @@ if __name__ == "__main__":
     if not os.path.exists(input_path):
         raise FileNotFoundError(f"--input_video does not exist: {input_path}")
     if os.path.isfile(input_path):
-        if not input_path.lower().endswith(".mp4"):
+        if not is_video_file(input_path):
             raise ValueError(
-                f"--input_video must be an .mp4 file or a directory, got file: {input_path}"
+                f"--input_video must be a video file or a directory, got file: {input_path}"
             )
     elif os.path.isdir(input_path):
         # Optional: check whether the directory contains images
